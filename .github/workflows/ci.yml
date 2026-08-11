@@ -61,5 +61,7 @@ jobs:
       # An sdist that cannot build from its own tarball is a broken release, and
       # nothing else in CI would notice.
       - run: maturin sdist --out dist
-      - run: pip install --no-binary :all: dist/*.tar.gz
+      # Compiles the extension from the tarball's own sources; a wheel would
+      # defeat the point of the check.
+      - run: "pip install --no-binary :all: dist/*.tar.gz"
       - run: python -c "import blip25_vocoder; print(blip25_vocoder.__version__)"
