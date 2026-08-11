@@ -1,0 +1,22 @@
+[package]
+name = "blip25-vocoder-py"
+version = "1.0.0"
+edition = "2021"
+authors = ["Chance Lindsey"]
+license = "MIT"
+description = "Python bindings for blip25-vocoder (P25 voice codec)"
+repository = "https://github.com/openBLIP25/blip25-vocoder-py"
+publish = false
+
+[lib]
+name = "_blip25_vocoder"
+crate-type = ["cdylib"]
+
+[dependencies]
+blip25-vocoder = "1.0"
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
+numpy = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
