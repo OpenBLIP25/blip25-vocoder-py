@@ -28,13 +28,17 @@ jobs:
       - name: install
         run: |
           python -m pip install --upgrade pip
-          pip install maturin pytest numpy
-      # Built and tested as an installed wheel, not an in-tree import, so the
-      # packaging is under test alongside the bindings.
+          pip install pytest numpy
+      # `pip install .` builds through the declared maturin backend and installs
+      # the result, so the packaging is under test alongside the bindings.
+      # `maturin develop` is not used here: it requires an active virtualenv,
+      # which a setup-python runner does not have.
       - name: build and install the extension
-        run: maturin develop --release
+        run: pip install .
+      # The package source lives under `python/`, not at the repo root, so an
+      # import here resolves to what `pip install` just put in site-packages.
       - name: pytest
-        run: pytest tests/ -q
+        run: python -m pytest tests/ -q
 
   lint:
     name: fmt + clippy
