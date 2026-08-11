@@ -1,7 +1,11 @@
 name: Wheels
 
 # Builds release wheels and an sdist. Publishing to PyPI happens only on a
-# version tag, and only if the repo secret PYPI_API_TOKEN is set.
+# version tag, via Trusted Publishing — no API token is stored anywhere.
+#
+# The PyPI trusted-publisher entry names this file by its filename
+# (`wheels.yml`). Renaming or moving it silently breaks publishing until the
+# entry on PyPI is updated to match.
 #
 # Release flow:
 #   1. Bump `version` in pyproject.toml AND Cargo.toml, commit to main.
@@ -71,20 +75,24 @@ jobs:
     needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # Trusted Publishing (OIDC). PyPI is configured with a publisher pinned to
+    # this repository AND this workflow filename, so renaming this file breaks
+    # publishing until the PyPI entry is updated to match. No API token exists
+    # or is needed: GitHub mints a short-lived identity token per run.
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: refuse to publish without a token
+      - name: the artifacts must actually be there
         run: |
-          if [ -z "${{ secrets.PYPI_API_TOKEN }}" ]; then
-            echo "::error::PYPI_API_TOKEN is not set; nothing was published."
-            exit 1
-          fi
-      - uses: PyO3/maturin-action@v1
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          ls -l dist
+          test -n "$(ls dist/*.whl 2>/dev/null)" || { echo "::error::no wheels to publish"; exit 1; }
+          test -n "$(ls dist/*.tar.gz 2>/dev/null)" || { echo "::error::no sdist to publish"; exit 1; }
+      - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          command: upload
-          args: --non-interactive --skip-existing dist/*
+          # A version already on PyPI is an error, not something to skip past:
+          # it means the tag was pushed twice and the second push is a mistake.
+          skip-existing: false
