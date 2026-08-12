@@ -12,11 +12,13 @@ boundary as 1-D ``numpy.int16``; wire frames cross as ``bytes``.
     18
 """
 
+from . import fullrate
 from . import halfrate
 from ._blip25_vocoder import (
     FRAME_SAMPLES,
     Disposition,
     EnhancementMode,
+    FrameStatus,
     LiveDecoder,
     LiveEncoder,
     Rate,
@@ -29,11 +31,13 @@ __all__ = [
     "FRAME_SAMPLES",
     "Disposition",
     "EnhancementMode",
+    "FrameStatus",
     "LiveDecoder",
     "LiveEncoder",
     "Rate",
     "Transcoder",
     "Vocoder",
     "__version__",
+    "fullrate",
     "halfrate",
 ]

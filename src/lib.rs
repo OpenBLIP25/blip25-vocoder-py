@@ -15,6 +15,7 @@
 #![allow(clippy::useless_conversion)]
 
 use blip25_vocoder::enhancement::{ClassicalConfig, EnhancementMode};
+use blip25_vocoder::fullrate::frame as frf;
 use blip25_vocoder::halfrate::{frame as hrf, priority as hrp};
 use blip25_vocoder::vocoder::{self as bv, FrameDisposition, Rate as BRate};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
@@ -148,6 +149,79 @@ impl From<&EnhancementMode> for PyEnhancementMode {
             // until it gets a name of its own.
             _ => PyEnhancementMode::Classical,
         }
+    }
+}
+
+/// What your FEC layer saw on a frame, handed to the codec so it can conceal.
+///
+/// Build with [`FrameStatus.clean`], [`FrameStatus.lost`], or
+/// [`FrameStatus.new`]. Only pass `clean()` when the frame really was clean:
+/// claiming a clean frame on a damaged stream disables concealment exactly
+/// when the channel needs it.
+#[pyclass(eq, frozen, name = "FrameStatus")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PyFrameStatus {
+    inner: bv::FrameStatus,
+}
+
+#[pymethods]
+impl PyFrameStatus {
+    /// A clean frame: no concealment, nothing forced.
+    #[staticmethod]
+    fn clean() -> Self {
+        Self {
+            inner: bv::FrameStatus::CLEAN,
+        }
+    }
+
+    /// A frame the transport could not recover: hold the previous one and fade
+    /// out over roughly four frames. The usual status for a dropped frame.
+    #[staticmethod]
+    fn lost() -> Self {
+        Self {
+            inner: bv::FrameStatus::LOST,
+        }
+    }
+
+    /// Build from a raw error metric of any range.
+    ///
+    /// The value is clamped into the codec's live 0..=15 band for you — a raw
+    /// metric of 255 passed through unclamped would silently mean "no
+    /// concealment" on the worst frame in the stream. Set `mute=True` to force
+    /// silence within one frame instead of fading.
+    #[new]
+    #[pyo3(signature = (error_rate, mute = false))]
+    fn new(error_rate: u32, mute: bool) -> Self {
+        Self {
+            inner: bv::FrameStatus::new(error_rate, mute),
+        }
+    }
+
+    /// Severity of the errors the FEC layer corrected, 0 (clean) to 15 (worst).
+    #[getter]
+    fn error_rate(&self) -> u8 {
+        self.inner.error_rate
+    }
+
+    /// The frame was lost entirely: hold the previous one and fade out.
+    #[getter]
+    fn lost_flag(&self) -> bool {
+        self.inner.lost
+    }
+
+    /// Force silence within one frame. Takes precedence over `lost`.
+    #[getter]
+    fn mute(&self) -> bool {
+        self.inner.mute
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FrameStatus(error_rate={}, lost={}, mute={})",
+            self.inner.error_rate,
+            if self.inner.lost { "True" } else { "False" },
+            if self.inner.mute { "True" } else { "False" },
+        )
     }
 }
 
@@ -306,6 +380,64 @@ impl PyVocoder {
     ) -> PyResult<Bound<'py, PyArray1<i16>>> {
         let pcm = self.inner.decode_soft(llrs.as_slice()?).map_err(map_err)?;
         Ok(pcm.into_pyarray_bound(py))
+    }
+
+    /// Decode one frame, telling the codec what the channel did to it.
+    ///
+    /// Use this when **your own** FEC layer ran upstream and already knows the
+    /// error count — passing that in drives concealment correctly. Decoding a
+    /// damaged frame as if it were clean disables concealment exactly when the
+    /// channel needs it.
+    fn decode_bits_with_status<'py>(
+        &mut self,
+        py: Python<'py>,
+        bits: &[u8],
+        status: &PyFrameStatus,
+    ) -> PyResult<Bound<'py, PyArray1<i16>>> {
+        let pcm = self
+            .inner
+            .decode_bits_with_status(bits, status.inner)
+            .map_err(map_err)?;
+        Ok(pcm.into_pyarray_bound(py))
+    }
+
+    /// Encode one PCM frame to **info vectors**, stopping before the wire
+    /// layer.
+    ///
+    /// P25 encrypts these vectors, not the FEC-bearing frame: the keystream
+    /// XOR sits between the vocoder and the burst. A sender handling encrypted
+    /// voice encodes to info vectors here, encrypts, and applies FEC itself.
+    fn encode_info(&mut self, pcm: PyReadonlyArray1<'_, i16>) -> PyResult<Vec<u16>> {
+        self.inner.encode_info(pcm.as_slice()?).map_err(map_err)
+    }
+
+    /// Decode from info vectors you already recovered, skipping the wire layer.
+    ///
+    /// The receive side of [`encode_info`]: strip FEC, decrypt, then call this.
+    /// Pass a `FrameStatus` describing what your FEC layer saw — use
+    /// `FrameStatus.lost()` for a slot with nothing usable in it, and call it
+    /// anyway so the codec stays in step with the sender.
+    fn decode_info<'py>(
+        &mut self,
+        py: Python<'py>,
+        info: Vec<u16>,
+        status: &PyFrameStatus,
+    ) -> PyResult<Bound<'py, PyArray1<i16>>> {
+        let pcm = self
+            .inner
+            .decode_info(&info, status.inner)
+            .map_err(map_err)?;
+        Ok(pcm.into_pyarray_bound(py))
+    }
+
+    /// Drain the encoder's one-frame look-ahead at end of stream. Returns the
+    /// remaining frames, if any.
+    fn flush_encode<'py>(&mut self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        self.inner
+            .flush_encode()
+            .iter()
+            .map(|b| PyBytes::new_bound(py, b))
+            .collect()
     }
 
     /// Clear cross-frame state. Call between independent streams, or between
@@ -600,6 +732,49 @@ fn register_halfrate(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+// ── fullrate channel-frame toolkit ──────────────────────────────────────
+// The peer of `halfrate`: the eight info vectors b̂₀..b̂₇ and the 72 on-air
+// dibits of a P25 Phase 1 frame.
+
+/// FEC-encode eight info vectors to the 72 on-air dibits.
+///
+/// The Rust name is disambiguated from the half-rate function of the same
+/// purpose; on the Python side the two live in separate submodules and both
+/// are called `encode_frame`.
+#[pyfunction]
+#[pyo3(name = "encode_frame")]
+fn fr_encode_frame<'py>(py: Python<'py>, info: [u16; 8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &frf::encode_frame(&info))
+}
+
+/// Strip the FEC layer from an 18-byte on-air frame, returning the 11-byte
+/// info-only payload — the bytes P25 encryption operates on.
+#[pyfunction]
+fn fec_to_info_bytes<'py>(py: Python<'py>, frame: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    require_len(frame, 18, "fec_to_info_bytes")?;
+    let arr: &[u8; 18] = frame.try_into().expect("length checked above");
+    Ok(PyBytes::new_bound(
+        py,
+        &bv::full_rate_fec_to_info_bytes(arr),
+    ))
+}
+
+fn register_fullrate(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let m = PyModule::new_bound(parent.py(), "fullrate")?;
+    m.add_function(wrap_pyfunction!(fr_encode_frame, &m)?)?;
+    m.add_function(wrap_pyfunction!(fec_to_info_bytes, &m)?)?;
+    m.add("INFO_WIDTHS", frf::INFO_WIDTHS.to_vec())?;
+    m.add("CODE_WIDTHS", frf::CODE_WIDTHS.to_vec())?;
+    m.add("INFO_BITS_TOTAL", frf::INFO_BITS_TOTAL)?;
+    parent.add_submodule(&m)?;
+    parent
+        .py()
+        .import_bound("sys")?
+        .getattr("modules")?
+        .set_item("blip25_vocoder._blip25_vocoder.fullrate", &m)?;
+    Ok(())
+}
+
 #[pymodule]
 fn _blip25_vocoder(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -607,10 +782,12 @@ fn _blip25_vocoder(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRate>()?;
     m.add_class::<PyEnhancementMode>()?;
     m.add_class::<PyDisposition>()?;
+    m.add_class::<PyFrameStatus>()?;
     m.add_class::<PyVocoder>()?;
     m.add_class::<PyLiveEncoder>()?;
     m.add_class::<PyLiveDecoder>()?;
     m.add_class::<PyTranscoder>()?;
     register_halfrate(m)?;
+    register_fullrate(m)?;
     Ok(())
 }

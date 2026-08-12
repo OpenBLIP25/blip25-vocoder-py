@@ -130,6 +130,43 @@ voiced/unvoiced discriminator.
 parity to count. Rising values are the channel degrading before concealment
 engages — a useful signal to surface in a receiver UI.
 
+## When your own FEC layer is upstream
+
+If something ahead of this package already ran FEC and knows how damaged the
+frame was, hand that in — the codec conceals with it, and it is not advisory:
+
+```python
+from blip25_vocoder import FrameStatus
+
+pcm = rx.decode_bits_with_status(frame, FrameStatus.clean())
+pcm = rx.decode_bits_with_status(frame, FrameStatus.lost())    # hold + fade
+pcm = rx.decode_bits_with_status(frame, FrameStatus(err_count))
+```
+
+`FrameStatus(n)` clamps a raw error metric into the codec's live 0–15 band for
+you. Passing an unclamped 255 straight through would silently mean *no
+concealment* on the worst frame in the stream. Pass `mute=True` to drop to
+silence within one frame instead of fading.
+
+## Encrypted voice: the info-vector seam
+
+P25 encrypts the vocoder payload, not the FEC-bearing frame — the keystream XOR
+sits between the vocoder and the burst. So an encrypted link stops before the
+wire layer in both directions:
+
+```python
+info = tx.encode_info(pcm)                      # -> list[int] vectors
+# ... your encryption, your FEC, your framing ...
+pcm = rx.decode_info(info, FrameStatus.clean())
+```
+
+Call `decode_info` even for a slot with nothing usable in it — pass
+`FrameStatus.lost()` — so the codec stays in step with the sender.
+
+To go the other way from an already-framed stream,
+`fullrate.fec_to_info_bytes(frame18)` strips the FEC layer and returns the
+11-byte payload encryption operates on.
+
 ## Soft-decision decode
 
 If your demodulator can surface per-bit confidence, feed LLRs instead of hard
@@ -152,6 +189,16 @@ half_frame = t.transcode(full_frame)
 Same-rate FEC ⇄ no-FEC hops are exact. Cross-rate conversion is close in audio
 terms but **not** bit-exact with the reference converter — see the upstream
 CHANGELOG's known limitations before relying on it for interop.
+
+## Ending a stream
+
+`LiveEncoder.flush()` handles this for you. Driving `Vocoder.encode_pcm`
+frame-by-frame instead, call `flush_encode()` at the end to drain the encoder's
+one-frame look-ahead — otherwise the last frame of audio never comes out:
+
+```python
+tail = tx.flush_encode()        # list[bytes], possibly empty
+```
 
 ## Non-P25 carriers: the halfrate toolkit
 
@@ -176,6 +223,25 @@ Constants for laying out your own framing: `INFO_WIDTHS`, `CODE_WIDTHS`,
 
 D-STAR uses first-generation AMBE rather than the half-rate codec here and is
 not supported.
+
+`fullrate` is the Phase 1 peer of the same layer — eight info vectors instead of
+four, 72 dibits instead of 36:
+
+```python
+from blip25_vocoder import fullrate
+
+payload11 = fullrate.fec_to_info_bytes(frame18)   # strip the FEC layer
+dibits = fullrate.encode_frame(info8)             # 8 vectors -> 72 dibits
+```
+
+## What this package does not wrap
+
+Two things in the Rust crate have no Python equivalent, deliberately:
+
+- **The iterator streams** (`encode_stream` / `decode_stream`) — `LiveEncoder`
+  and `LiveDecoder` cover the same ground and fit Python better.
+- **`VocoderBuilder`** — the one thing it configures, enhancement, is a plain
+  setter here.
 
 ## Types at the boundary
 
