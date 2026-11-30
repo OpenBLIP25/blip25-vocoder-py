@@ -10,13 +10,13 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "blip25-vocoder"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f9aee7245798876b2d5abe6e641acbc2fc9fee3facab0972b29894e973f2382"
+checksum = "238b762e81060599a66f0a8eddc8817848c5320a8b0d7869ff808d59eef79726"
 
 [[package]]
 name = "blip25-vocoder-py"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blip25-vocoder",
  "numpy",

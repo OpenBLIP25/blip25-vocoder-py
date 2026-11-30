@@ -60,7 +60,7 @@ impl PyRate {
     /// On-wire byte count for one frame at this rate.
     #[getter]
     fn fec_frame_bytes(&self) -> usize {
-        BRate::from(*self).fec_frame_bytes()
+        BRate::from(*self).frame_bytes()
     }
 
     /// PCM samples in one frame. `160` at every rate.
@@ -331,7 +331,7 @@ impl PyVocoder {
     /// On-wire byte count for one frame at this rate.
     #[getter]
     fn fec_frame_bytes(&self) -> usize {
-        self.inner.fec_frame_bytes()
+        self.inner.frame_bytes()
     }
 
     /// Per-bit LLR count [`decode_soft`] expects, or `None` on the info-only
